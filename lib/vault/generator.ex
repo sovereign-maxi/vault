@@ -1,0 +1,471 @@
+defmodule Vault.Generator do
+  @moduledoc """
+  Timer-driven GenServer orchestrating the reserve proof generation cycle.
+
+  Every interval: capture snapshot -> self-attest -> sign -> evaluate ->
+  publish to configured publishers.
+
+  ## Configuration
+
+      Vault.Generator.start_link(
+        source: MyApp.VaultSource,
+        publishers: [MyApp.NostrPublisher, Vault.Publisher.JSONFile],
+        interval_ms: 600_000,
+        data_dir: "/data"
+      )
+
+  ## Security
+
+  The Ed25519 signing key is held in GenServer state and persisted to
+  disk at `{data_dir}/keys/vault_generator.key` with `0600` permissions.
+  Key material is **not encrypted at rest** — the calling application
+  should ensure the data directory has appropriate filesystem permissions.
+  The key is also visible via `:sys.get_state/1` and in crash dumps.
+  """
+
+  use GenServer
+
+  alias Vault.{Attestation, Detector, Proof, Snapshot}
+
+  require Logger
+
+  @default_interval_ms 10 * 60 * 1_000
+  @max_history 100
+  @proofs_table Vault.Generator
+  @proofs_dets Vault.Generator.Durable
+
+  # --- Public API ---
+
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    name = Keyword.get(opts, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, opts, name: name)
+  end
+
+  @doc "Returns the most recently generated proof. Lock-free ETS read."
+  @spec latest() :: Proof.t() | nil
+  def latest do
+    case :ets.lookup(@proofs_table, :latest) do
+      [{:latest, proof}] -> proof
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @doc "Returns the current reserve status."
+  @spec status(GenServer.server()) :: Detector.status()
+  def status(server \\ __MODULE__) do
+    GenServer.call(server, :status)
+  end
+
+  @doc "Returns proof history (most recent first). Lock-free ETS read."
+  @spec history(non_neg_integer()) :: [Proof.t()]
+  def history(limit \\ 20) do
+    # Walk backwards from the most recent integer key. :latest is an
+    # atom which sorts after integers in :ordered_set, so skip it.
+    start_key =
+      case :ets.last(@proofs_table) do
+        :latest -> :ets.prev(@proofs_table, :latest)
+        key -> key
+      end
+
+    @proofs_table
+    |> collect_recent(start_key, limit, [])
+    |> Enum.reverse()
+  rescue
+    ArgumentError -> []
+  end
+
+  defp collect_recent(_table, :"$end_of_table", _remaining, acc), do: acc
+  defp collect_recent(_table, _key, 0, acc), do: acc
+  defp collect_recent(_table, :latest, _remaining, acc), do: acc
+
+  defp collect_recent(table, key, remaining, acc) when is_atom(key) do
+    # Skip non-integer keys (like :latest)
+    collect_recent(table, :ets.prev(table, key), remaining, acc)
+  end
+
+  defp collect_recent(table, key, remaining, acc) do
+    case :ets.lookup(table, key) do
+      [{_ts, proof}] ->
+        collect_recent(table, :ets.prev(table, key), remaining - 1, [proof | acc])
+
+      _other ->
+        collect_recent(table, :ets.prev(table, key), remaining, acc)
+    end
+  end
+
+  @doc "Triggers an immediate proof generation cycle."
+  @spec generate_now(GenServer.server()) :: :ok | {:error, :overloaded}
+  def generate_now(server \\ __MODULE__) do
+    pid = if is_pid(server), do: server, else: Process.whereis(server)
+
+    case pid && Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} when len > 10 ->
+        {:error, :overloaded}
+
+      _other ->
+        GenServer.cast(server, :generate_now)
+    end
+  end
+
+  # --- GenServer Callbacks ---
+
+  @impl GenServer
+  def init(opts) do
+    source = Keyword.fetch!(opts, :source)
+    publishers = Keyword.get(opts, :publishers, [])
+    attestation_collector = Keyword.get(opts, :attestation_collector, nil)
+    interval = Keyword.get(opts, :interval_ms, @default_interval_ms)
+    data_dir = Keyword.get(opts, :data_dir, "data")
+    dets_file = Keyword.get(opts, :dets_file)
+    keys_dir = Keyword.get(opts, :keys_dir)
+    halt_check = Keyword.get(opts, :halt_check)
+
+    guardian_key = load_or_generate_key(keys_dir || Path.join(data_dir, "keys"))
+    signer = Keyword.get(opts, :signer, &default_signer/2)
+
+    table =
+      if :ets.whereis(@proofs_table) == :undefined do
+        :ets.new(@proofs_table, [:named_table, :protected, :ordered_set, read_concurrency: true])
+      else
+        @proofs_table
+      end
+
+    open_and_restore_proofs(dets_file || Path.join(data_dir, "vault_proofs.dets"), table)
+    schedule_cycle(interval)
+
+    {:ok,
+     %{
+       source: source,
+       publishers: publishers,
+       interval_ms: interval,
+       data_dir: data_dir,
+       guardian_key: guardian_key,
+       signer: signer,
+       attestation_collector: attestation_collector,
+       halt_check: halt_check,
+       generating: false,
+       reserve_status: :healthy,
+       table: table
+     }}
+  end
+
+  @impl GenServer
+  def handle_call(:status, _from, state) do
+    {:reply, state.reserve_status, state}
+  end
+
+  @impl GenServer
+  def handle_cast(:generate_now, %{generating: true} = state) do
+    {:noreply, state}
+  end
+
+  def handle_cast(:generate_now, state) do
+    {:noreply, run_proof_cycle(state)}
+  end
+
+  @impl GenServer
+  def handle_info(:run_cycle, %{generating: true} = state) do
+    schedule_cycle(state.interval_ms)
+    {:noreply, state}
+  end
+
+  def handle_info(:run_cycle, state) do
+    state =
+      if state.halt_check && state.halt_check.() == :halted do
+        Logger.debug("Generator: skipping proof cycle (system halted)")
+        state
+      else
+        run_proof_cycle(state)
+      end
+
+    schedule_cycle(state.interval_ms)
+    {:noreply, state}
+  end
+
+  def handle_info(_msg, state) do
+    {:noreply, state}
+  end
+
+  @impl GenServer
+  def terminate(_reason, _state) do
+    if :dets.info(@proofs_dets) != :undefined do
+      :dets.close(@proofs_dets)
+    end
+
+    :ok
+  end
+
+  @impl GenServer
+  def format_status(_reason, [pdict, state]) do
+    [pdict, %{state | guardian_key: :redacted}]
+  end
+
+  # --- Private ---
+
+  defp run_proof_cycle(state) do
+    state = %{state | generating: true}
+
+    try do
+      snapshot = Snapshot.capture(state.source)
+      proof = Proof.new(snapshot)
+
+      {guardian_id, privkey, _pubkey} = state.guardian_key
+      attestation = Attestation.create({guardian_id, privkey}, snapshot)
+      proof = Proof.add_attestation(proof, attestation)
+
+      # Collect attestations from federation peers if collector is configured.
+      # Falls back to self-signed proof if no collector or if collection fails.
+      proof = collect_peer_attestations(proof, snapshot, state.attestation_collector)
+
+      {:ok, proof} = Proof.transition(proof, :signing)
+
+      proof =
+        case state.signer.(proof, state.guardian_key) do
+          {:ok, signature} ->
+            %{proof | threshold_signature: signature}
+
+          {:error, reason} ->
+            Logger.warning("Generator: signer rejected proof: #{inspect(reason)}")
+            throw({:signer_rejected, reason})
+        end
+
+      {reserve_status, transition} =
+        Detector.evaluate_transition(snapshot, state.reserve_status)
+
+      log_transition(transition, reserve_status, snapshot)
+
+      # Transition to :published before storing so inline EventBus
+      # subscribers that read history from the :proof_generated event see
+      # the fresh proof without having to wait for the next tick.
+      {:ok, proof} = Proof.transition(proof, :published)
+      store_proof(proof, state.table)
+
+      # Now run publishers. They may return an augmented proof (with
+      # publish_ref) or a failed proof (if all publishers failed).
+      proof = publish_to_channels(proof, state.publishers)
+      store_proof(proof, state.table)
+
+      ratio_str = format_ratio(snapshot.reserve_ratio)
+      attestation_count = map_size(proof.attestations)
+
+      Logger.info(
+        "Generator: reserve proof generated: ratio=#{ratio_str}, status=#{reserve_status}, attestations=#{attestation_count}"
+      )
+
+      %{state | generating: false, reserve_status: reserve_status}
+    rescue
+      error ->
+        Logger.error(
+          "Generator: proof cycle failed: #{inspect(error)}\n#{Exception.format_stacktrace(__STACKTRACE__)}"
+        )
+
+        %{state | generating: false}
+    catch
+      :throw, {:signer_rejected, _reason} ->
+        %{state | generating: false}
+    end
+  end
+
+  defp collect_peer_attestations(proof, _snapshot, nil), do: proof
+
+  defp collect_peer_attestations(proof, snapshot, collector) do
+    case collector.collect(snapshot) do
+      {:ok, attestations} when is_list(attestations) ->
+        Enum.reduce(attestations, proof, fn att, acc ->
+          Proof.add_attestation(acc, att)
+        end)
+
+      {:error, reason} ->
+        Logger.warning("Generator: peer attestation collection failed: #{inspect(reason)}")
+        proof
+    end
+  rescue
+    error ->
+      Logger.warning("Generator: peer attestation collection error: #{inspect(error)}")
+      proof
+  end
+
+  # Proof is already in :published state when this is called. Fans out
+  # to configured publishers and returns either the same proof (with a
+  # publish_ref if a publisher attached one) or a :failed proof if all
+  # publishers failed.
+  defp publish_to_channels(proof, []), do: proof
+
+  defp publish_to_channels(proof, publishers) do
+    results =
+      Enum.map(publishers, fn publisher ->
+        try do
+          publisher.publish(proof)
+        rescue
+          error -> {:error, {publisher, error}}
+        end
+      end)
+
+    any_success? = Enum.any?(results, &match?({:ok, _ref}, &1))
+
+    if any_success? do
+      ref =
+        Enum.find_value(results, fn
+          {:ok, ref} -> ref
+          _error -> nil
+        end)
+
+      %{proof | publish_ref: ref}
+    else
+      Logger.warning("Generator: all publishers failed")
+      {:ok, failed} = Proof.transition(proof, :failed)
+      failed
+    end
+  end
+
+  defp log_transition(:unchanged, _status, _snapshot), do: :ok
+
+  defp log_transition(:degraded, status, snapshot) do
+    Logger.warning(
+      "Detector: reserve status degraded to #{status}: " <>
+        "ratio=#{format_ratio(snapshot.reserve_ratio)}, " <>
+        "deficit=#{Snapshot.deficit_sats(snapshot)} sats"
+    )
+  end
+
+  defp log_transition(:recovered, status, snapshot) do
+    Logger.info(
+      "Detector: reserve recovered to #{status}: " <>
+        "ratio=#{format_ratio(snapshot.reserve_ratio)}"
+    )
+  end
+
+  defp store_proof(proof, table) do
+    ts = DateTime.to_unix(proof.snapshot.captured_at, :microsecond)
+    :ets.insert(table, {ts, proof})
+    :ets.insert(table, {:latest, proof})
+    persist_proof(ts, proof)
+    evict_old_proofs(table)
+  end
+
+  defp persist_proof(ts, proof) do
+    :dets.insert(@proofs_dets, {ts, proof})
+    :dets.insert(@proofs_dets, {:latest, proof})
+    :dets.sync(@proofs_dets)
+  rescue
+    _error -> :ok
+  end
+
+  defp evict_old_proofs(table) do
+    # :ordered_set keys are sorted. Size includes the :latest entry.
+    size = :ets.info(table, :size) - 1
+
+    if size > @max_history do
+      evict_oldest(table, size - @max_history)
+    end
+  end
+
+  defp evict_oldest(_table, 0), do: :ok
+
+  defp evict_oldest(table, remaining) do
+    # Walk from first key (smallest integer = oldest).
+    # Atoms sort AFTER integers in :ordered_set, so :latest is at the end.
+    case :ets.first(table) do
+      :"$end_of_table" ->
+        :ok
+
+      key when is_integer(key) ->
+        :ets.delete(table, key)
+        evict_oldest(table, remaining - 1)
+
+      _non_integer ->
+        :ok
+    end
+  end
+
+  defp open_and_restore_proofs(dets_path, table) do
+    File.mkdir_p!(Path.dirname(dets_path))
+    dets_path = String.to_charlist(dets_path)
+
+    case :dets.open_file(@proofs_dets, file: dets_path, type: :set) do
+      {:ok, _ref} ->
+        restored =
+          :dets.foldl(
+            fn {key, proof}, count ->
+              :ets.insert(table, {key, proof})
+              count + 1
+            end,
+            0,
+            @proofs_dets
+          )
+
+        if restored > 0 do
+          Logger.info("Generator: restored #{restored} proofs from disk")
+        end
+
+      {:error, reason} ->
+        Logger.error("Generator: failed to open proofs DETS: #{inspect(reason)}")
+    end
+  rescue
+    error ->
+      Logger.error("Generator: proof restoration failed: #{inspect(error)}")
+  end
+
+  defp schedule_cycle(interval_ms) do
+    Process.send_after(self(), :run_cycle, interval_ms)
+  end
+
+  defp load_or_generate_key(keys_dir) do
+    if String.contains?(keys_dir, "..") do
+      raise ArgumentError, "keys_dir must not contain path traversal (..): #{keys_dir}"
+    end
+
+    key_path = Path.join(keys_dir, "vault_generator.key")
+
+    # Ed25519 key tuple should be ~120 bytes serialized. Reject anything
+    # larger than 1KB to prevent deserialization of crafted payloads.
+    case File.read(key_path) do
+      {:ok, data} when byte_size(data) > 1024 ->
+        Logger.warning(
+          "Generator: key file suspiciously large (#{byte_size(data)} bytes), regenerating"
+        )
+
+        File.rm(key_path)
+        generate_new_key(key_path)
+
+      {:ok, data} ->
+        :erlang.binary_to_term(data, [:safe])
+
+      {:error, _reason} ->
+        generate_new_key(key_path)
+    end
+  rescue
+    error ->
+      Logger.warning("Generator: key persistence failed, using ephemeral: #{inspect(error)}")
+      {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+      guardian_id = binary_part(:crypto.hash(:sha256, pub), 0, 16)
+      {guardian_id, priv, pub}
+  end
+
+  defp generate_new_key(key_path) do
+    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    guardian_id = binary_part(:crypto.hash(:sha256, pub), 0, 16)
+    key = {guardian_id, priv, pub}
+
+    key_path |> Path.dirname() |> File.mkdir_p!()
+    File.write!(key_path, :erlang.term_to_binary(key))
+    File.chmod!(key_path, 0o600)
+
+    Logger.info("Generator: generated new signing key")
+    key
+  end
+
+  defp default_signer(proof, {_guardian_id, privkey, _pubkey}) do
+    canonical = Proof.canonical_bytes(proof)
+    signature = :crypto.sign(:eddsa, :none, canonical, [privkey, :ed25519])
+    {:ok, signature}
+  end
+
+  defp format_ratio(:infinity), do: "infinity"
+
+  defp format_ratio(ratio) when is_number(ratio),
+    do: Float.to_string(Float.round(ratio * 1.0, 4))
+end
