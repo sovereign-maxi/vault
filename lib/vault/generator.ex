@@ -18,9 +18,24 @@ defmodule Vault.Generator do
 
   The Ed25519 signing key is held in GenServer state and persisted to
   disk at `{data_dir}/keys/vault_generator.key` with `0600` permissions.
-  Key material is **not encrypted at rest** — the calling application
-  should ensure the data directory has appropriate filesystem permissions.
-  The key is also visible via `:sys.get_state/1` and in crash dumps.
+
+  By default the key is written in plaintext — calling applications
+  that have an at-rest cipher available SHOULD pass a `:cipher` opt:
+
+      Vault.Generator.start_link(
+        ...,
+        cipher: {&MyApp.encrypt/1, &MyApp.decrypt/1}
+      )
+
+  When set, the encrypt fn wraps the serialised key on persist and
+  the decrypt fn unwraps it on load. Both must return `{:ok, binary}`
+  on success or `{:error, reason}` on failure. A decrypt failure
+  raises rather than silently regenerating, so a tampered or
+  unreadable key file forces operator attention rather than a silent
+  identity rotation.
+
+  The key is also visible via `:sys.get_state/1` and in crash dumps —
+  `format_status/2` redacts the in-memory copy.
   """
 
   use GenServer
@@ -57,6 +72,16 @@ defmodule Vault.Generator do
   @spec status(GenServer.server()) :: Detector.status()
   def status(server \\ __MODULE__) do
     GenServer.call(server, :status)
+  end
+
+  @doc """
+  Returns the issuing node's Ed25519 public key as a binary, so
+  verifiers can check the `threshold_signature` on each proof
+  against `Proof.canonical_bytes/1`.
+  """
+  @spec guardian_pubkey(GenServer.server()) :: {:ok, binary()} | {:error, :not_available}
+  def guardian_pubkey(server \\ __MODULE__) do
+    GenServer.call(server, :guardian_pubkey)
   end
 
   @doc "Returns proof history (most recent first). Lock-free ETS read."
@@ -122,8 +147,9 @@ defmodule Vault.Generator do
     dets_file = Keyword.get(opts, :dets_file)
     keys_dir = Keyword.get(opts, :keys_dir)
     halt_check = Keyword.get(opts, :halt_check)
+    cipher = Keyword.get(opts, :cipher)
 
-    guardian_key = load_or_generate_key(keys_dir || Path.join(data_dir, "keys"))
+    guardian_key = load_or_generate_key(keys_dir || Path.join(data_dir, "keys"), cipher)
     signer = Keyword.get(opts, :signer, &default_signer/2)
 
     table =
@@ -155,6 +181,14 @@ defmodule Vault.Generator do
   @impl GenServer
   def handle_call(:status, _from, state) do
     {:reply, state.reserve_status, state}
+  end
+
+  def handle_call(:guardian_pubkey, _from, %{guardian_key: {_id, _priv, pub}} = state) do
+    {:reply, {:ok, pub}, state}
+  end
+
+  def handle_call(:guardian_pubkey, _from, state) do
+    {:reply, {:error, :not_available}, state}
   end
 
   @impl GenServer
@@ -301,6 +335,17 @@ defmodule Vault.Generator do
           publisher.publish(proof)
         rescue
           error -> {:error, {publisher, error}}
+        catch
+          # A publisher implemented as a GenServer.call can raise :exit
+          # (`{:noproc, _}`, `{:timeout, _}`, etc.) when its server is
+          # mid-restart. Without this catch the exit propagates past the
+          # rescue, kills the Generator, and after three crashes inside
+          # five seconds the supervisor's max_restarts trips and the
+          # whole reserves subtree comes down. Treating an exited
+          # publisher as a failed publish lets the cycle continue and
+          # the supervisor's rest_for_one bring the publisher back on
+          # its own schedule.
+          kind, reason -> {:error, {publisher, {:publisher_exit, kind, reason}}}
         end
       end)
 
@@ -413,49 +458,75 @@ defmodule Vault.Generator do
     Process.send_after(self(), :run_cycle, interval_ms)
   end
 
-  defp load_or_generate_key(keys_dir) do
+  defp load_or_generate_key(keys_dir, cipher) do
     if String.contains?(keys_dir, "..") do
       raise ArgumentError, "keys_dir must not contain path traversal (..): #{keys_dir}"
     end
 
     key_path = Path.join(keys_dir, "vault_generator.key")
 
-    # Ed25519 key tuple should be ~120 bytes serialized. Reject anything
-    # larger than 1KB to prevent deserialization of crafted payloads.
+    # Plaintext Ed25519 key tuple should be ~120 bytes serialized; an
+    # encrypted blob from a typical AES-256-GCM cipher tacks on a few
+    # dozen more for IV + tag. 4KB upper bound covers both with margin
+    # while still rejecting deserialisation of crafted payloads.
     case File.read(key_path) do
-      {:ok, data} when byte_size(data) > 1024 ->
-        Logger.warning(
-          "Generator: key file suspiciously large (#{byte_size(data)} bytes), regenerating"
-        )
-
-        File.rm(key_path)
-        generate_new_key(key_path)
+      {:ok, data} when byte_size(data) > 4096 ->
+        raise "Generator: refusing to start — key file at #{key_path} is suspiciously " <>
+                "large (#{byte_size(data)} bytes). Investigate before clearing."
 
       {:ok, data} ->
-        :erlang.binary_to_term(data, [:safe])
+        decode_key!(data, cipher, key_path)
 
-      {:error, _reason} ->
-        generate_new_key(key_path)
+      {:error, :enoent} ->
+        generate_new_key(key_path, cipher)
+
+      {:error, reason} ->
+        raise "Generator: refusing to start — could not read key file at #{key_path} " <>
+                "(#{inspect(reason)})"
     end
-  rescue
-    error ->
-      Logger.warning("Generator: key persistence failed, using ephemeral: #{inspect(error)}")
-      {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
-      guardian_id = binary_part(:crypto.hash(:sha256, pub), 0, 16)
-      {guardian_id, priv, pub}
   end
 
-  defp generate_new_key(key_path) do
+  defp decode_key!(data, nil, _key_path) do
+    :erlang.binary_to_term(data, [:safe])
+  end
+
+  defp decode_key!(data, {_encrypt, decrypt}, key_path) do
+    case decrypt.(data) do
+      {:ok, plaintext} ->
+        :erlang.binary_to_term(plaintext, [:safe])
+
+      {:error, reason} ->
+        raise "Generator: refusing to start — key file at #{key_path} would not decrypt " <>
+                "(#{inspect(reason)}). Silently regenerating would replace the published " <>
+                "guardian identity that historical proofs are signed against."
+    end
+  end
+
+  defp generate_new_key(key_path, cipher) do
     {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
     guardian_id = binary_part(:crypto.hash(:sha256, pub), 0, 16)
     key = {guardian_id, priv, pub}
 
     key_path |> Path.dirname() |> File.mkdir_p!()
-    File.write!(key_path, :erlang.term_to_binary(key))
+    File.write!(key_path, encode_key!(key, cipher))
     File.chmod!(key_path, 0o600)
 
     Logger.info("Generator: generated new signing key")
     key
+  end
+
+  defp encode_key!(key, nil) do
+    :erlang.term_to_binary(key)
+  end
+
+  defp encode_key!(key, {encrypt, _decrypt}) do
+    case encrypt.(:erlang.term_to_binary(key)) do
+      {:ok, ciphertext} ->
+        ciphertext
+
+      {:error, reason} ->
+        raise "Generator: could not encrypt new key (#{inspect(reason)})"
+    end
   end
 
   defp default_signer(proof, {_guardian_id, privkey, _pubkey}) do
