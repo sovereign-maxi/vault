@@ -12,8 +12,8 @@ defmodule Vault.Attestation do
   @enforce_keys [
     :guardian_id,
     :snapshot_id,
-    :total_held_sats,
-    :outstanding_sats,
+    :total_held,
+    :outstanding,
     :signature,
     :created_at
   ]
@@ -21,8 +21,8 @@ defmodule Vault.Attestation do
   defstruct [
     :guardian_id,
     :snapshot_id,
-    :total_held_sats,
-    :outstanding_sats,
+    :total_held,
+    :outstanding,
     :signature,
     :created_at
   ]
@@ -30,8 +30,8 @@ defmodule Vault.Attestation do
   @type t :: %__MODULE__{
           guardian_id: binary(),
           snapshot_id: binary(),
-          total_held_sats: non_neg_integer(),
-          outstanding_sats: non_neg_integer(),
+          total_held: non_neg_integer(),
+          outstanding: non_neg_integer(),
           signature: binary(),
           created_at: DateTime.t()
         }
@@ -49,8 +49,8 @@ defmodule Vault.Attestation do
     attestation = %__MODULE__{
       guardian_id: guardian_id,
       snapshot_id: snapshot.id,
-      total_held_sats: snapshot.total_held_sats,
-      outstanding_sats: snapshot.outstanding_sats,
+      total_held: snapshot.total_held,
+      outstanding: snapshot.outstanding,
       signature: <<>>,
       created_at: now
     }
@@ -85,7 +85,7 @@ defmodule Vault.Attestation do
   Format: domain_tag ++ version ++ guardian_id ++ snapshot_id ++
           total_held(u64be) ++ outstanding(u64be) ++ timestamp(u64be)
 
-  Includes domain separation ("vault:att:v1") to prevent cross-protocol
+  Includes domain separation (`"vault:att:v1"`) to prevent cross-protocol
   signature replay, and timestamp to prevent replay across snapshots.
   """
   @spec canonical_bytes(t()) :: binary()
@@ -95,8 +95,8 @@ defmodule Vault.Attestation do
     "vault:att:v1:" <>
       att.guardian_id <>
       att.snapshot_id <>
-      <<att.total_held_sats::unsigned-big-integer-size(64)>> <>
-      <<att.outstanding_sats::unsigned-big-integer-size(64)>> <>
+      <<att.total_held::unsigned-big-integer-size(64)>> <>
+      <<att.outstanding::unsigned-big-integer-size(64)>> <>
       <<timestamp::unsigned-big-integer-size(64)>>
   end
 end

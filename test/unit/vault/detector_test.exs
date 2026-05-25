@@ -4,7 +4,7 @@ defmodule Vault.DetectorTest do
   alias Vault.{Detector, Snapshot}
 
   defp snap(held, outstanding) do
-    Snapshot.from_values(total_held_sats: held, outstanding_sats: outstanding)
+    Snapshot.from_values(total_held: held, outstanding: outstanding)
   end
 
   describe "evaluate/1" do

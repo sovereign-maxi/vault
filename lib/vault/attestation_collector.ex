@@ -8,7 +8,7 @@ defmodule Vault.AttestationCollector do
   and the collector returns the gathered attestations.
 
   If a peer's snapshot disagrees with the leader's, it should reject
-  rather than attest — disagreement is a critical signal.
+  rather than attest. Disagreement is a critical signal.
 
   ## Example
 

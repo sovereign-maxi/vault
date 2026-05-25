@@ -17,8 +17,8 @@ defmodule Vault.Publisher.JSONFileTest do
 
     snapshot =
       Snapshot.from_values(
-        total_held_sats: 100_000,
-        outstanding_sats: 50_000,
+        total_held: 100_000,
+        outstanding: 50_000,
         asset_ids: ["ks-1"],
         metadata: %{epoch_id: 7}
       )
@@ -44,8 +44,8 @@ defmodule Vault.Publisher.JSONFileTest do
     {:ok, content} = File.read(path)
     {:ok, decoded} = Jason.decode(content)
 
-    assert decoded["total_held_sats"] == 100_000
-    assert decoded["outstanding_sats"] == 50_000
+    assert decoded["total_held"] == 100_000
+    assert decoded["outstanding"] == 50_000
     assert decoded["reserve_ratio"] == 2.0
     assert decoded["asset_ids"] == ["ks-1"]
     assert decoded["attestation_count"] == 0
@@ -56,7 +56,7 @@ defmodule Vault.Publisher.JSONFileTest do
   test "multiple proofs create separate files", %{proof: proof, dir: dir} do
     {:ok, _path1} = JSONFile.publish(proof)
 
-    snap2 = Snapshot.from_values(total_held_sats: 200_000, outstanding_sats: 100_000)
+    snap2 = Snapshot.from_values(total_held: 200_000, outstanding: 100_000)
     {:ok, signing_proof2} = snap2 |> Proof.new() |> Proof.transition(:signing)
     {:ok, _path2} = JSONFile.publish(signing_proof2)
 

@@ -116,7 +116,7 @@ defmodule Vault.Proof do
   def canonical_bytes(%__MODULE__{snapshot: snap}) do
     timestamp = DateTime.to_unix(snap.captured_at)
 
-    # Use sorted JSON for metadata hash — deterministic across OTP
+    # Use sorted JSON for metadata hash: deterministic across OTP
     # versions and map key ordering (unlike :erlang.term_to_binary).
     string_keyed =
       snap.metadata
@@ -127,8 +127,8 @@ defmodule Vault.Proof do
 
     payload =
       "vault:proof:v1:" <>
-        <<snap.total_held_sats::unsigned-big-integer-size(64)>> <>
-        <<snap.outstanding_sats::unsigned-big-integer-size(64)>> <>
+        <<snap.total_held::unsigned-big-integer-size(64)>> <>
+        <<snap.outstanding::unsigned-big-integer-size(64)>> <>
         <<timestamp::unsigned-big-integer-size(64)>> <>
         metadata_hash
 

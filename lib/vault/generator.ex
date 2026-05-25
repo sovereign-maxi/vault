@@ -19,7 +19,7 @@ defmodule Vault.Generator do
   The Ed25519 signing key is held in GenServer state and persisted to
   disk at `{data_dir}/keys/vault_generator.key` with `0600` permissions.
 
-  By default the key is written in plaintext — calling applications
+  By default the key is written in plaintext; calling applications
   that have an at-rest cipher available SHOULD pass a `:cipher` opt:
 
       Vault.Generator.start_link(
@@ -34,7 +34,7 @@ defmodule Vault.Generator do
   unreadable key file forces operator attention rather than a silent
   identity rotation.
 
-  The key is also visible via `:sys.get_state/1` and in crash dumps —
+  The key is also visible via `:sys.get_state/1` and in crash dumps;
   `format_status/2` redacts the in-memory copy.
   """
 
@@ -372,7 +372,7 @@ defmodule Vault.Generator do
     Logger.warning(
       "Detector: reserve status degraded to #{status}: " <>
         "ratio=#{format_ratio(snapshot.reserve_ratio)}, " <>
-        "deficit=#{Snapshot.deficit_sats(snapshot)} sats"
+        "deficit=#{Snapshot.deficit(snapshot)}"
     )
   end
 
@@ -471,7 +471,7 @@ defmodule Vault.Generator do
     # while still rejecting deserialisation of crafted payloads.
     case File.read(key_path) do
       {:ok, data} when byte_size(data) > 4096 ->
-        raise "Generator: refusing to start — key file at #{key_path} is suspiciously " <>
+        raise "Generator: refusing to start; key file at #{key_path} is suspiciously " <>
                 "large (#{byte_size(data)} bytes). Investigate before clearing."
 
       {:ok, data} ->
@@ -481,7 +481,7 @@ defmodule Vault.Generator do
         generate_new_key(key_path, cipher)
 
       {:error, reason} ->
-        raise "Generator: refusing to start — could not read key file at #{key_path} " <>
+        raise "Generator: refusing to start; could not read key file at #{key_path} " <>
                 "(#{inspect(reason)})"
     end
   end
@@ -496,7 +496,7 @@ defmodule Vault.Generator do
         :erlang.binary_to_term(plaintext, [:safe])
 
       {:error, reason} ->
-        raise "Generator: refusing to start — key file at #{key_path} would not decrypt " <>
+        raise "Generator: refusing to start; key file at #{key_path} would not decrypt " <>
                 "(#{inspect(reason)}). Silently regenerating would replace the published " <>
                 "guardian identity that historical proofs are signed against."
     end

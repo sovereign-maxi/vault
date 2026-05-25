@@ -66,7 +66,7 @@ defmodule MyApp.VaultSource do
 
   @impl Vault.Source
   def reserves do
-    %{total_sats: MyApp.Lightning.balance_sats()}
+    %{total_held: MyApp.Lightning.balance()}
   end
 
   @impl Vault.Source
@@ -119,14 +119,14 @@ alias Vault.Snapshot
 
 # Capture from a source module
 snap = Snapshot.capture(MyApp.VaultSource)
-snap.total_held_sats      # 100_000
-snap.outstanding_sats     # 30_000
+snap.total_held      # 100_000
+snap.outstanding     # 30_000
 snap.reserve_ratio        # 3.333...
 
 # Query solvency
 Snapshot.solvent?(snap)     # true
-Snapshot.deficit_sats(snap) # 0
-Snapshot.surplus_sats(snap) # 70_000
+Snapshot.deficit(snap) # 0
+Snapshot.surplus(snap) # 70_000
 ```
 
 ### Attestations
@@ -195,14 +195,15 @@ end
 
 ## Architecture
 
-- **Source behaviour** — products define WHERE the data comes from, Vault handles the rest
-- **Publisher behaviour** — pluggable output channels (Nostr, files, APIs, etc.)
-- **Ed25519 attestations** — each guardian independently signs snapshots
-- **Federation attestation** — optional `AttestationCollector` behaviour for multi-guardian proof verification
-- **DETS persistence** — proof history survives process restarts
-- **Graduated detection** — healthy/warning/deficit/critical with transition tracking
-- **Timer-driven** — configurable interval, on-demand generation
-- **Deterministic serialization** — canonical big-endian u64 encoding for cross-architecture verification
+* **Source behaviour**: products define where the data comes from; Vault handles the rest
+* **Publisher behaviour**: pluggable output channels (Nostr, files, APIs, etc.)
+* **Ed25519 attestations**: each guardian independently signs snapshots
+* **Federation attestation**: optional `AttestationCollector` behaviour for multi-guardian proof verification
+* **DETS persistence**: proof history survives process restarts
+* **Graduated detection**: healthy/warning/deficit/critical with transition tracking
+* **Timer-driven**: configurable interval, on-demand generation
+* **Deterministic serialization**: canonical big-endian u64 encoding for cross-architecture verification
+* **Unit-agnostic**: amounts are integers in the host application's atomic unit (satoshis, piconero, etc.); Vault never interprets the unit
 
 ## Development
 

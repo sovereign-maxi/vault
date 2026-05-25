@@ -33,7 +33,7 @@ defmodule Vault.GeneratorTest do
   end
 
   # Fires generate_now (a GenServer.cast) and forces the Generator to
-  # finish processing it before returning — :sys.get_state is a
+  # finish processing it before returning. :sys.get_state is a
   # synchronous call that flushes the mailbox, so by the time this
   # returns the proof has been stored in ETS. Replaces Process.sleep
   # based wait-for-cast-to-run patterns: those are race conditions and
@@ -70,8 +70,8 @@ defmodule Vault.GeneratorTest do
       proof = Generator.latest()
       assert proof != nil
       assert proof.status == :published
-      assert proof.snapshot.total_held_sats == 100_000
-      assert proof.snapshot.outstanding_sats == 50_000
+      assert proof.snapshot.total_held == 100_000
+      assert proof.snapshot.outstanding == 50_000
     end
 
     test "updates status after generation", %{data_dir: dir} do

@@ -3,10 +3,11 @@ defmodule Vault.Detector do
   Evaluates reserve ratio from snapshots and returns graduated status.
 
   Thresholds:
-  - `:healthy`          — ratio >= 1.01
-  - `:warning`          — ratio >= 1.0 and < 1.01
-  - `:deficit`          — ratio >= 0.95 and < 1.0
-  - `:critical_deficit` — ratio < 0.95
+
+  * `:healthy`: ratio >= 1.01
+  * `:warning`: ratio >= 1.0 and < 1.01
+  * `:deficit`: ratio >= 0.95 and < 1.0
+  * `:critical_deficit`: ratio < 0.95
   """
 
   alias Vault.Snapshot
@@ -21,13 +22,14 @@ defmodule Vault.Detector do
   Evaluates a snapshot and returns the reserve status.
 
   Accepts optional thresholds:
-  - `:healthy` — ratio above which status is healthy (default: 1.01)
-  - `:warning` — ratio above which status is warning (default: 1.0)
-  - `:critical` — ratio below which status is critical (default: 0.95)
+
+  * `:healthy`: ratio above which status is healthy (default: 1.01)
+  * `:warning`: ratio above which status is warning (default: 1.0)
+  * `:critical`: ratio below which status is critical (default: 0.95)
   """
   @spec evaluate(Snapshot.t(), keyword()) :: status()
   def evaluate(snapshot, opts \\ [])
-  def evaluate(%Snapshot{outstanding_sats: 0}, _opts), do: :healthy
+  def evaluate(%Snapshot{outstanding: 0}, _opts), do: :healthy
   def evaluate(%Snapshot{reserve_ratio: :infinity}, _opts), do: :healthy
 
   def evaluate(%Snapshot{reserve_ratio: ratio}, opts) when is_number(ratio) do

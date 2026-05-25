@@ -3,7 +3,7 @@ defmodule Vault.TestSource do
   @behaviour Vault.Source
 
   @impl Vault.Source
-  def reserves, do: %{total_sats: 100_000}
+  def reserves, do: %{total_held: 100_000}
 
   @impl Vault.Source
   def liabilities, do: %{issued: 80_000, redeemed: 30_000, outstanding: 50_000}
@@ -20,7 +20,7 @@ defmodule Vault.EmptySource do
   @behaviour Vault.Source
 
   @impl Vault.Source
-  def reserves, do: %{total_sats: 0}
+  def reserves, do: %{total_held: 0}
 
   @impl Vault.Source
   def liabilities, do: %{issued: 0, redeemed: 0, outstanding: 0}
@@ -37,7 +37,7 @@ defmodule Vault.DeficitSource do
   @behaviour Vault.Source
 
   @impl Vault.Source
-  def reserves, do: %{total_sats: 40_000}
+  def reserves, do: %{total_held: 40_000}
 
   @impl Vault.Source
   def liabilities, do: %{issued: 100_000, redeemed: 50_000, outstanding: 50_000}

@@ -5,6 +5,11 @@ defmodule Vault.Source do
   Products implement this to feed Vault with the data it needs to
   generate reserve proofs. Vault calls these during each proof cycle.
 
+  Vault is unit-agnostic: all amounts are reported in whatever
+  atomic unit the host application uses (satoshis, piconero, etc.).
+  Vault never interprets the unit; it just sums, compares, and
+  serializes.
+
   ## Example
 
       defmodule MyApp.VaultSource do
@@ -12,8 +17,8 @@ defmodule Vault.Source do
 
         @impl Vault.Source
         def reserves do
-          balance = MyApp.Lightning.balance_sats()
-          %{total_sats: balance}
+          balance = MyApp.Lightning.balance()
+          %{total_held: balance}
         end
 
         @impl Vault.Source
@@ -33,13 +38,14 @@ defmodule Vault.Source do
       end
   """
 
-  @doc "Returns the total reserves held. Must include `:total_sats`. May include additional keys."
+  @doc "Returns the total reserves held. Must include `:total_held`. May include additional keys."
   @callback reserves() :: map()
 
   @doc """
   Returns current liability state.
 
-  Must include `:issued`, `:redeemed`, and `:outstanding` (all in sats).
+  Must include `:issued`, `:redeemed`, and `:outstanding`. All values
+  are non-negative integers in the host's atomic unit.
   """
   @callback liabilities() :: %{
               issued: non_neg_integer(),
@@ -54,7 +60,7 @@ defmodule Vault.Source do
   Returns product-specific metadata to include in snapshots.
 
   Common fields: `epoch_id`, `state_root`, `spent_count`.
-  All fields are optional — return `%{}` if none apply.
+  All fields are optional; return `%{}` if none apply.
   """
   @callback metadata() :: map()
 end

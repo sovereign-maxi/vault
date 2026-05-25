@@ -31,8 +31,8 @@ defmodule Vault.Publisher.JSONFile do
         %{
           id: Base.encode16(proof.id, case: :lower),
           status: proof.status,
-          total_held_sats: proof.snapshot.total_held_sats,
-          outstanding_sats: proof.snapshot.outstanding_sats,
+          total_held: proof.snapshot.total_held,
+          outstanding: proof.snapshot.outstanding,
           reserve_ratio: format_ratio(proof.snapshot.reserve_ratio),
           asset_ids: proof.snapshot.asset_ids,
           attestation_count: map_size(proof.attestations),

@@ -4,7 +4,7 @@ defmodule Vault.ProofTest do
   alias Vault.{Attestation, Proof, Snapshot}
 
   setup do
-    snapshot = Snapshot.from_values(total_held_sats: 100_000, outstanding_sats: 50_000)
+    snapshot = Snapshot.from_values(total_held: 100_000, outstanding: 50_000)
     {:ok, snapshot: snapshot}
   end
 
@@ -127,8 +127,8 @@ defmodule Vault.ProofTest do
     end
 
     test "different snapshots produce different bytes" do
-      s1 = Snapshot.from_values(total_held_sats: 100, outstanding_sats: 50)
-      s2 = Snapshot.from_values(total_held_sats: 200, outstanding_sats: 50)
+      s1 = Snapshot.from_values(total_held: 100, outstanding: 50)
+      s2 = Snapshot.from_values(total_held: 200, outstanding: 50)
 
       refute Proof.canonical_bytes(Proof.new(s1)) == Proof.canonical_bytes(Proof.new(s2))
     end
