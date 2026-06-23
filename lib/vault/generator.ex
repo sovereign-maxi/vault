@@ -207,8 +207,11 @@ defmodule Vault.Generator do
     {:reply, {:error, :not_available}, state}
   end
 
-  def handle_call({:attest_snapshot, %Snapshot{} = snapshot}, _from,
-        %{guardian_key: {id, priv, _pub}} = state) do
+  def handle_call(
+        {:attest_snapshot, %Snapshot{} = snapshot},
+        _from,
+        %{guardian_key: {id, priv, _pub}} = state
+      ) do
     attestation = Attestation.create({id, priv}, snapshot)
     {:reply, {:ok, attestation}, state}
   end
