@@ -84,6 +84,22 @@ defmodule Vault.Generator do
     GenServer.call(server, :guardian_pubkey)
   end
 
+  @doc """
+  Signs an arbitrary snapshot with the local guardian's Ed25519 key
+  and returns a `Vault.Attestation`. Used by federation peers to
+  endorse another guardian's snapshot during attestation collection:
+  the peer verifies the snapshot independently against its own
+  source, then calls this helper to produce a signed endorsement.
+
+  Returns `{:error, :not_available}` if the local guardian key has
+  not been loaded yet (pre-first-cycle boot).
+  """
+  @spec attest_snapshot(GenServer.server(), Snapshot.t()) ::
+          {:ok, Attestation.t()} | {:error, :not_available}
+  def attest_snapshot(server \\ __MODULE__, %Snapshot{} = snapshot) do
+    GenServer.call(server, {:attest_snapshot, snapshot})
+  end
+
   @doc "Returns proof history (most recent first). Lock-free ETS read."
   @spec history(non_neg_integer()) :: [Proof.t()]
   def history(limit \\ 20) do
@@ -188,6 +204,16 @@ defmodule Vault.Generator do
   end
 
   def handle_call(:guardian_pubkey, _from, state) do
+    {:reply, {:error, :not_available}, state}
+  end
+
+  def handle_call({:attest_snapshot, %Snapshot{} = snapshot}, _from,
+        %{guardian_key: {id, priv, _pub}} = state) do
+    attestation = Attestation.create({id, priv}, snapshot)
+    {:reply, {:ok, attestation}, state}
+  end
+
+  def handle_call({:attest_snapshot, _snapshot}, _from, state) do
     {:reply, {:error, :not_available}, state}
   end
 

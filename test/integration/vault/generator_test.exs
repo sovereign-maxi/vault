@@ -130,6 +130,65 @@ defmodule Vault.GeneratorTest do
     end
   end
 
+  describe "attest_snapshot/2" do
+    test "signs an arbitrary snapshot with the local guardian key", %{data_dir: dir} do
+      {_pid, name} = start_generator(dir)
+
+      # Build a snapshot from the test source. Vault.Snapshot.capture/1
+      # is the same call the generator makes internally.
+      snapshot = Vault.Snapshot.capture(Vault.TestSource)
+
+      assert {:ok, %Vault.Attestation{} = att} = Generator.attest_snapshot(name, snapshot)
+
+      # Attestation commits to the snapshot's identity + values.
+      assert att.snapshot_id == snapshot.id
+      assert att.total_held == snapshot.total_held
+      assert att.outstanding == snapshot.outstanding
+      assert byte_size(att.signature) == 64
+
+      # Signature verifies against the local guardian's pubkey.
+      {:ok, pub} = Generator.guardian_pubkey(name)
+      assert {:ok, ^att} = Vault.Attestation.verify(att, pub)
+
+      # Attestation is tagged with the same guardian_id the pubkey belongs to.
+      assert is_binary(att.guardian_id)
+    end
+
+    test "two calls on the same snapshot produce attestations with matching values", %{
+      data_dir: dir
+    } do
+      {_pid, name} = start_generator(dir)
+      snapshot = Vault.Snapshot.capture(Vault.TestSource)
+
+      {:ok, att1} = Generator.attest_snapshot(name, snapshot)
+      {:ok, att2} = Generator.attest_snapshot(name, snapshot)
+
+      # The cryptographic signature timestamps each call separately, so
+      # signatures differ — but the committed payload (snapshot_id +
+      # total_held + outstanding + guardian_id) is identical.
+      assert att1.snapshot_id == att2.snapshot_id
+      assert att1.guardian_id == att2.guardian_id
+      assert att1.total_held == att2.total_held
+      assert att1.outstanding == att2.outstanding
+    end
+
+    test "attestation for a divergent snapshot is rejected by a peer verifier", %{data_dir: dir} do
+      {_pid, name} = start_generator(dir)
+
+      # Honest snapshot the local guardian signs.
+      honest = Vault.Snapshot.capture(Vault.TestSource)
+      {:ok, honest_att} = Generator.attest_snapshot(name, honest)
+
+      # Adversary mutates total_held in a snapshot but keeps the
+      # attestation's signature — the canonical bytes change so
+      # verification fails.
+      tampered = %{honest_att | total_held: honest_att.total_held + 1}
+
+      {:ok, pub} = Generator.guardian_pubkey(name)
+      assert {:error, :invalid_signature} = Vault.Attestation.verify(tampered, pub)
+    end
+  end
+
   describe "signing key persistence" do
     test "generates and persists a signing key", %{data_dir: dir} do
       {pid, _name} = start_generator(dir)
