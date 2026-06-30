@@ -457,10 +457,15 @@ defmodule Vault.Generator do
 
   defp open_and_restore_proofs(dets_path, table) do
     File.mkdir_p!(Path.dirname(dets_path))
+    string_dets_path = dets_path
     dets_path = String.to_charlist(dets_path)
 
     case :dets.open_file(@proofs_dets, file: dets_path, type: :set) do
       {:ok, _ref} ->
+        # Restrict the proofs file to owner-only so a hostile-provider
+        # filesystem snapshot can't read the durable proof history.
+        File.chmod(string_dets_path, 0o600)
+
         restored =
           :dets.foldl(
             fn {key, proof}, count ->
