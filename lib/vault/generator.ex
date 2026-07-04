@@ -81,7 +81,10 @@ defmodule Vault.Generator do
   """
   @spec guardian_pubkey(GenServer.server()) :: {:ok, binary()} | {:error, :not_available}
   def guardian_pubkey(server \\ __MODULE__) do
-    GenServer.call(server, :guardian_pubkey)
+    case read_guardian_key(server) do
+      {_id, _priv, pub} -> {:ok, pub}
+      nil -> {:error, :not_available}
+    end
   end
 
   @doc """
@@ -92,12 +95,35 @@ defmodule Vault.Generator do
   source, then calls this helper to produce a signed endorsement.
 
   Returns `{:error, :not_available}` if the local guardian key has
-  not been loaded yet (pre-first-cycle boot).
+  not been loaded yet.
   """
   @spec attest_snapshot(GenServer.server(), Snapshot.t()) ::
           {:ok, Attestation.t()} | {:error, :not_available}
   def attest_snapshot(server \\ __MODULE__, %Snapshot{} = snapshot) do
-    GenServer.call(server, {:attest_snapshot, snapshot})
+    case read_guardian_key(server) do
+      {id, priv, _pub} -> {:ok, Attestation.create({id, priv}, snapshot)}
+      nil -> {:error, :not_available}
+    end
+  end
+
+  # Guardian key is published to persistent_term in `init/1` and
+  # erased in `terminate/2`; `attest_snapshot/2` and `guardian_pubkey/1`
+  # read it directly so they don't queue behind the Generator's
+  # own proof cycle. Keyed by registered name for multi-instance safety.
+  defp guardian_key_pt_key(name) when is_atom(name), do: {__MODULE__, name, :guardian_key}
+
+  defp guardian_key_pt_key(pid) when is_pid(pid) do
+    name =
+      case Process.info(pid, :registered_name) do
+        {:registered_name, n} when is_atom(n) -> n
+        _other -> __MODULE__
+      end
+
+    {__MODULE__, name, :guardian_key}
+  end
+
+  defp read_guardian_key(server) do
+    :persistent_term.get(guardian_key_pt_key(server), nil)
   end
 
   @doc "Returns proof history (most recent first). Lock-free ETS read."
@@ -155,6 +181,7 @@ defmodule Vault.Generator do
 
   @impl GenServer
   def init(opts) do
+    name = Keyword.get(opts, :name, __MODULE__)
     source = Keyword.fetch!(opts, :source)
     publishers = Keyword.get(opts, :publishers, [])
     attestation_collector = Keyword.get(opts, :attestation_collector, nil)
@@ -168,6 +195,8 @@ defmodule Vault.Generator do
     guardian_key = load_or_generate_key(keys_dir || Path.join(data_dir, "keys"), cipher)
     signer = Keyword.get(opts, :signer, &default_signer/2)
 
+    :persistent_term.put(guardian_key_pt_key(name), guardian_key)
+
     table =
       if :ets.whereis(@proofs_table) == :undefined do
         :ets.new(@proofs_table, [:named_table, :protected, :ordered_set, read_concurrency: true])
@@ -180,6 +209,7 @@ defmodule Vault.Generator do
 
     {:ok,
      %{
+       name: name,
        source: source,
        publishers: publishers,
        interval_ms: interval,
@@ -197,27 +227,6 @@ defmodule Vault.Generator do
   @impl GenServer
   def handle_call(:status, _from, state) do
     {:reply, state.reserve_status, state}
-  end
-
-  def handle_call(:guardian_pubkey, _from, %{guardian_key: {_id, _priv, pub}} = state) do
-    {:reply, {:ok, pub}, state}
-  end
-
-  def handle_call(:guardian_pubkey, _from, state) do
-    {:reply, {:error, :not_available}, state}
-  end
-
-  def handle_call(
-        {:attest_snapshot, %Snapshot{} = snapshot},
-        _from,
-        %{guardian_key: {id, priv, _pub}} = state
-      ) do
-    attestation = Attestation.create({id, priv}, snapshot)
-    {:reply, {:ok, attestation}, state}
-  end
-
-  def handle_call({:attest_snapshot, _snapshot}, _from, state) do
-    {:reply, {:error, :not_available}, state}
   end
 
   @impl GenServer
@@ -253,7 +262,9 @@ defmodule Vault.Generator do
   end
 
   @impl GenServer
-  def terminate(_reason, _state) do
+  def terminate(_reason, state) do
+    :persistent_term.erase(guardian_key_pt_key(state.name))
+
     if :dets.info(@proofs_dets) != :undefined do
       :dets.close(@proofs_dets)
     end
