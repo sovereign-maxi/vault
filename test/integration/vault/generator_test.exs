@@ -189,6 +189,26 @@ defmodule Vault.GeneratorTest do
     end
   end
 
+  describe "attestation_threshold gate" do
+    test "publishes when self-attestation count meets threshold=1 (default)", %{data_dir: dir} do
+      {_pid, name} = start_generator(dir)
+      generate_sync(name)
+
+      assert %{status: :published} = Generator.latest()
+    end
+
+    test "refuses to publish when threshold=2 and no collector supplies a peer attestation",
+         %{data_dir: dir} do
+      # 2-of-3 federated deployments MUST configure threshold=2 so
+      # the loss of every peer blocks publication rather than
+      # producing a self-signed "healthy" proof.
+      {_pid, name} = start_generator(dir, attestation_threshold: 2)
+      generate_sync(name)
+
+      assert Generator.latest() == nil
+    end
+  end
+
   describe "signing key persistence" do
     test "generates and persists a signing key", %{data_dir: dir} do
       {pid, _name} = start_generator(dir)

@@ -185,6 +185,13 @@ defmodule Vault.Generator do
     source = Keyword.fetch!(opts, :source)
     publishers = Keyword.get(opts, :publishers, [])
     attestation_collector = Keyword.get(opts, :attestation_collector, nil)
+    # Minimum attestation count required to publish. Default 1 =
+    # "self-attestation is sufficient" (backward-compat for single-
+    # node deployments). Federated deployments MUST override to
+    # their true threshold (2 for a 2-of-3 federation) — otherwise a
+    # partitioned or compromised peer's refusal has no gate: the
+    # cycle publishes a self-signed proof.
+    attestation_threshold = Keyword.get(opts, :attestation_threshold, 1)
     interval = Keyword.get(opts, :interval_ms, @default_interval_ms)
     data_dir = Keyword.get(opts, :data_dir, "data")
     dets_file = Keyword.get(opts, :dets_file)
@@ -217,6 +224,7 @@ defmodule Vault.Generator do
        guardian_key: guardian_key,
        signer: signer,
        attestation_collector: attestation_collector,
+       attestation_threshold: attestation_threshold,
        halt_check: halt_check,
        generating: false,
        reserve_status: :healthy,
@@ -294,6 +302,23 @@ defmodule Vault.Generator do
       # Falls back to self-signed proof if no collector or if collection fails.
       proof = collect_peer_attestations(proof, snapshot, state.attestation_collector)
 
+      # Gate publication on the configured attestation threshold. In
+      # 2-of-3 federated deployments this must be `2`; a partitioned
+      # or refusing peer then produces `attestation_count: 1` and
+      # publication is refused (the previous `sufficient_attestations?/2`
+      # was defined on Proof but never called). Fail-closed: no
+      # proof beats a self-attested one during quorum loss.
+      unless Proof.sufficient_attestations?(proof, state.attestation_threshold) do
+        Logger.warning(
+          "Generator: refusing to publish, reason=insufficient_attestations, " <>
+            "have=#{map_size(proof.attestations)}, need=#{state.attestation_threshold}"
+        )
+
+        throw(
+          {:insufficient_attestations, map_size(proof.attestations), state.attestation_threshold}
+        )
+      end
+
       {:ok, proof} = Proof.transition(proof, :signing)
 
       proof =
@@ -339,6 +364,9 @@ defmodule Vault.Generator do
         %{state | generating: false}
     catch
       :throw, {:signer_rejected, _reason} ->
+        %{state | generating: false}
+
+      :throw, {:insufficient_attestations, _have, _need} ->
         %{state | generating: false}
     end
   end
