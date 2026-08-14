@@ -35,7 +35,11 @@ defmodule Vault.Generator do
   identity rotation.
 
   The key is also visible via `:sys.get_state/1` and in crash dumps;
-  `format_status/2` redacts the in-memory copy.
+  `format_status/2` redacts the in-memory copy. The key tuple is
+  additionally held in `:persistent_term` (so federation peers can
+  attest without queueing behind a proof cycle) — readable by any
+  process on the node. Acceptable on a single-tenant node running
+  only trusted code; do not co-locate untrusted workloads.
   """
 
   use GenServer
@@ -192,6 +196,12 @@ defmodule Vault.Generator do
     # partitioned or compromised peer's refusal has no gate: the
     # cycle publishes a self-signed proof.
     attestation_threshold = Keyword.get(opts, :attestation_threshold, 1)
+    # Optional %{guardian_id => ed25519_pubkey} registry. When set,
+    # collected peer attestations are signature-verified against it
+    # BEFORE they count toward the threshold — a compromised collector
+    # cannot fabricate quorum. When unset, collector attestations are
+    # counted unverified (legacy behavior).
+    guardian_pubkeys = Keyword.get(opts, :guardian_pubkeys, nil)
     interval = Keyword.get(opts, :interval_ms, @default_interval_ms)
     data_dir = Keyword.get(opts, :data_dir, "data")
     dets_file = Keyword.get(opts, :dets_file)
@@ -225,6 +235,7 @@ defmodule Vault.Generator do
        signer: signer,
        attestation_collector: attestation_collector,
        attestation_threshold: attestation_threshold,
+       guardian_pubkeys: guardian_pubkeys,
        halt_check: halt_check,
        generating: false,
        reserve_status: :healthy,
@@ -300,7 +311,7 @@ defmodule Vault.Generator do
 
       # Collect attestations from federation peers if collector is configured.
       # Falls back to self-signed proof if no collector or if collection fails.
-      proof = collect_peer_attestations(proof, snapshot, state.attestation_collector)
+      proof = collect_peer_attestations(proof, snapshot, state)
 
       # Gate publication on the configured attestation threshold. In
       # 2-of-3 federated deployments this must be `2`; a partitioned
@@ -371,13 +382,21 @@ defmodule Vault.Generator do
     end
   end
 
-  defp collect_peer_attestations(proof, _snapshot, nil), do: proof
+  defp collect_peer_attestations(proof, _snapshot, %{attestation_collector: nil}), do: proof
 
-  defp collect_peer_attestations(proof, snapshot, collector) do
-    case collector.collect(snapshot) do
+  defp collect_peer_attestations(proof, snapshot, state) do
+    case state.attestation_collector.collect(snapshot) do
       {:ok, attestations} when is_list(attestations) ->
         Enum.reduce(attestations, proof, fn att, acc ->
-          Proof.add_attestation(acc, att)
+          if trusted_attestation?(att, state.guardian_pubkeys) do
+            Proof.add_attestation(acc, att)
+          else
+            Logger.warning(
+              "Generator: dropping unverifiable attestation, guardian_id=#{inspect(Map.get(att, :guardian_id))}"
+            )
+
+            acc
+          end
         end)
 
       {:error, reason} ->
@@ -388,6 +407,20 @@ defmodule Vault.Generator do
     error ->
       Logger.warning("Generator: peer attestation collection error: #{inspect(error)}")
       proof
+  end
+
+  # No registry configured: legacy behavior — collector attestations are
+  # counted unverified.
+  defp trusted_attestation?(_attestation, nil), do: true
+
+  # With a guardian registry, an attestation counts only if its
+  # guardian is known AND the signature verifies against the registered
+  # pubkey. Otherwise a compromised collector could fabricate quorum.
+  defp trusted_attestation?(%Attestation{} = att, guardian_pubkeys) do
+    case Map.fetch(guardian_pubkeys, att.guardian_id) do
+      {:ok, pubkey} -> match?({:ok, _}, Attestation.verify(att, pubkey))
+      :error -> false
+    end
   end
 
   # Proof is already in :published state when this is called. Fans out
@@ -473,6 +506,10 @@ defmodule Vault.Generator do
 
     if size > @max_history do
       evict_oldest(table, size - @max_history)
+
+      if :dets.info(@proofs_dets) != :undefined do
+        :dets.sync(@proofs_dets)
+      end
     end
   end
 
@@ -487,10 +524,19 @@ defmodule Vault.Generator do
 
       key when is_integer(key) ->
         :ets.delete(table, key)
+        dets_delete(key)
         evict_oldest(table, remaining - 1)
 
       _non_integer ->
         :ok
+    end
+  end
+
+  # Keep the durable store bounded alongside the in-memory one — an
+  # unbounded DETS file grows forever and slows boot restores.
+  defp dets_delete(key) do
+    if :dets.info(@proofs_dets) != :undefined do
+      :dets.delete(@proofs_dets, key)
     end
   end
 

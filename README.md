@@ -4,6 +4,8 @@ Reserve proof generation and attestation for custodial services.
 
 Periodically captures reserve snapshots, signs attestations, evaluates solvency, and publishes proofs to configured channels. Products implement `Vault.Source` to provide reserve and liability data. Vault handles the rest.
 
+Source: [github.com/sovereign-maxi/vault](https://github.com/sovereign-maxi/vault)
+
 ## Installation
 
 Add `vault` to your dependencies in `mix.exs`:
@@ -244,4 +246,4 @@ end
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

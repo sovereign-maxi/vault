@@ -87,6 +87,12 @@ defmodule Vault.Attestation do
 
   Includes domain separation (`"vault:att:v1"`) to prevent cross-protocol
   signature replay, and timestamp to prevent replay across snapshots.
+
+  The concatenation is unframed, so `guardian_id` and `snapshot_id`
+  MUST be fixed-length byte strings (16 and 32 bytes respectively, as
+  produced by `Vault.Generator`'s key handling). A variable-length id
+  would allow two different (guardian, snapshot) pairs to collide into
+  one payload.
   """
   @spec canonical_bytes(t()) :: binary()
   def canonical_bytes(%__MODULE__{} = att) do

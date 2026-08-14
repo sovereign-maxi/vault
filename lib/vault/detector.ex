@@ -21,6 +21,11 @@ defmodule Vault.Detector do
   @doc """
   Evaluates a snapshot and returns the reserve status.
 
+  Classification is done with integer cross-multiplication on
+  `total_held`/`outstanding` — the float `reserve_ratio` is display-only
+  and never used for status decisions (float rounding at very large
+  magnitudes could flip a boundary classification).
+
   Accepts optional thresholds:
 
   * `:healthy`: ratio above which status is healthy (default: 1.01)
@@ -29,20 +34,30 @@ defmodule Vault.Detector do
   """
   @spec evaluate(Snapshot.t(), keyword()) :: status()
   def evaluate(snapshot, opts \\ [])
+
   def evaluate(%Snapshot{outstanding: 0}, _opts), do: :healthy
   def evaluate(%Snapshot{reserve_ratio: :infinity}, _opts), do: :healthy
 
-  def evaluate(%Snapshot{reserve_ratio: ratio}, opts) when is_number(ratio) do
+  def evaluate(%Snapshot{} = snapshot, opts) do
     healthy = Keyword.get(opts, :healthy, @default_healthy_threshold)
     warning = Keyword.get(opts, :warning, @default_warning_threshold)
     critical = Keyword.get(opts, :critical, @default_critical_threshold)
 
+    held = snapshot.total_held
+    outstanding = snapshot.outstanding
+
     cond do
-      ratio >= healthy -> :healthy
-      ratio >= warning -> :warning
-      ratio >= critical -> :deficit
+      ratio_at_least?(held, outstanding, healthy) -> :healthy
+      ratio_at_least?(held, outstanding, warning) -> :warning
+      ratio_at_least?(held, outstanding, critical) -> :deficit
       true -> :critical_deficit
     end
+  end
+
+  # held/outstanding >= threshold, without floats:
+  # held * 10_000 >= outstanding * round(threshold * 10_000)
+  defp ratio_at_least?(held, outstanding, threshold) do
+    held * 10_000 >= outstanding * round(threshold * 10_000)
   end
 
   @doc """

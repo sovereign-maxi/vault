@@ -29,6 +29,15 @@ defmodule Vault.DetectorTest do
       assert Detector.evaluate(snap(0, 100)) == :critical_deficit
     end
 
+    test "classification is exact at extreme magnitudes (no float rounding)" do
+      # 2^60 — float64 cannot distinguish ±100 at this magnitude, so a
+      # float ratio rounds to exactly 1.0 and would read :warning.
+      outstanding = 1_152_921_504_606_846_976
+      assert Detector.evaluate(snap(outstanding - 100, outstanding)) == :deficit
+      assert Detector.evaluate(snap(outstanding, outstanding)) == :warning
+      assert Detector.evaluate(snap(outstanding + 100, outstanding)) == :warning
+    end
+
     test "healthy when no outstanding liabilities" do
       assert Detector.evaluate(snap(0, 0)) == :healthy
     end

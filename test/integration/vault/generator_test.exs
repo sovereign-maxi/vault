@@ -2,6 +2,7 @@ defmodule Vault.GeneratorTest do
   use ExUnit.Case, async: false
 
   alias Vault.Generator
+  alias Vault.TestCollector.{FixedKey, Forged, Success}
 
   setup do
     dir = Path.join(System.tmp_dir!(), "vault_gen_#{:erlang.unique_integer([:positive])}")
@@ -409,6 +410,77 @@ defmodule Vault.GeneratorTest do
       proof = Generator.latest()
       assert proof != nil
       assert map_size(proof.attestations) == 1
+    end
+  end
+
+  describe "attestation verification (guardian_pubkeys)" do
+    test "verified peer attestations count toward the threshold", %{data_dir: dir} do
+      pubkeys = %{
+        FixedKey.guardian_id() => FixedKey.pubkey()
+      }
+
+      {_pid, name} =
+        start_generator(dir,
+          attestation_collector: FixedKey,
+          attestation_threshold: 2,
+          guardian_pubkeys: pubkeys
+        )
+
+      generate_sync(name)
+
+      proof = Generator.latest()
+      assert proof.status == :published
+      assert map_size(proof.attestations) == 2
+    end
+
+    test "unknown-guardian attestations are dropped, publication refused", %{data_dir: dir} do
+      pubkeys = %{
+        FixedKey.guardian_id() => FixedKey.pubkey()
+      }
+
+      {_pid, name} =
+        start_generator(dir,
+          attestation_collector: Vault.TestCollector.Success,
+          attestation_threshold: 2,
+          guardian_pubkeys: pubkeys
+        )
+
+      generate_sync(name)
+
+      # Success signs with a random key — unknown to the registry, so the
+      # threshold is never met and nothing is published.
+      assert Generator.latest() == nil
+    end
+
+    test "forged attestations (known guardian id, wrong key) are dropped", %{data_dir: dir} do
+      pubkeys = %{
+        FixedKey.guardian_id() => FixedKey.pubkey()
+      }
+
+      {_pid, name} =
+        start_generator(dir,
+          attestation_collector: Forged,
+          attestation_threshold: 2,
+          guardian_pubkeys: pubkeys
+        )
+
+      generate_sync(name)
+
+      assert Generator.latest() == nil
+    end
+
+    test "without a registry, collector attestations count unverified (legacy)", %{data_dir: dir} do
+      {_pid, name} =
+        start_generator(dir,
+          attestation_collector: Vault.TestCollector.Success,
+          attestation_threshold: 2
+        )
+
+      generate_sync(name)
+
+      proof = Generator.latest()
+      assert proof.status == :published
+      assert map_size(proof.attestations) == 2
     end
   end
 end
